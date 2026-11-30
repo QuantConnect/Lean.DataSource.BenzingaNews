@@ -23,6 +23,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Text.RegularExpressions;
+using System.Threading;
 using QuantConnect.Configuration;
 
 namespace QuantConnect.DataProcessing
@@ -33,7 +35,7 @@ namespace QuantConnect.DataProcessing
     public class BenzingaNewsDataDownloader
     {
         private const string _baseUrl = "https://api.benzinga.com/api/v2";
-        private const int _retryMaxCount = 5;
+        private const int _retryMaxCount = 7;
 
         private readonly DirectoryInfo _destinationDirectory;
         private readonly RateGate _rateGate;
@@ -66,6 +68,7 @@ namespace QuantConnect.DataProcessing
         /// </summary>
         /// <param name="startDate">Starting date</param>
         /// <param name="endDate">Ending date</param>
+        /// <exception cref="Exception">A page failed every attempt</exception>
         public void Download(DateTime startDate, DateTime endDate, bool forceOverwrite = true)
         {
             foreach (var date in Time.EachDay(startDate, endDate))
@@ -84,8 +87,10 @@ namespace QuantConnect.DataProcessing
 
                 while (!finished)
                 {
+                    Exception lastError = null;
                     for (var retries = 0; retries < _retryMaxCount; retries++)
                     {
+                        lastError = null;
                         try
                         {
                             using (var client = new WebClient())
@@ -138,12 +143,48 @@ namespace QuantConnect.DataProcessing
                         }
                         catch (Exception error)
                         {
-                            Log.Error(error, $"Download failed. {_retryMaxCount - retries - 1} retries remaining");
+                            lastError = error;
+                            var retriesRemaining = _retryMaxCount - retries - 1;
+                            Log.Error(error, $"Download failed for {date:yyyy-MM-dd} on page {page}{DescribeResponse(error)}. {retriesRemaining} retries remaining");
+                            if (retriesRemaining > 0)
+                            {
+                                // Wait 15 seconds, doubling up to 8 minutes, about 15 minutes in all, so an outage on Benzinga's side has time to clear
+                                Thread.Sleep(TimeSpan.FromSeconds(15 << retries));
+                            }
                         }
+                    }
+
+                    // A page that failed every attempt fails the download: going on to the next page would skip its articles,
+                    // and when every page fails, such as when the API refuses us, the download would request pages forever
+                    if (lastError != null)
+                    {
+                        throw new Exception($"BenzingaNewsDataDownloader.Download(): Failed to get page {page} for {date:yyyy-MM-dd} after {_retryMaxCount} attempts", lastError);
                     }
 
                     page++;
                 }
+            }
+        }
+
+        /// <summary>
+        /// The status, Cloudflare ray and start of the body of a failed request's response, which tell who refused it and why
+        /// </summary>
+        private static string DescribeResponse(Exception error)
+        {
+            if (error is not WebException { Response: HttpWebResponse response })
+            {
+                return string.Empty;
+            }
+
+            try
+            {
+                using var reader = new StreamReader(response.GetResponseStream());
+                var body = Regex.Replace(reader.ReadToEnd(), @"\s+", " ").Trim();
+                return $": {(int)response.StatusCode} {response.StatusCode}, cf-ray {response.Headers["cf-ray"]}, body: {body.Substring(0, Math.Min(500, body.Length))}";
+            }
+            catch (Exception)
+            {
+                return $": {(int)response.StatusCode} {response.StatusCode}";
             }
         }
 
